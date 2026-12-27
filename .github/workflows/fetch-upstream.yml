@@ -1,0 +1,31 @@
+# Copies one fixed version of the Gadgetbridge source (AGPL-3.0) into the "upstream" branch.
+name: Fetch Gadgetbridge source
+on:
+  workflow_dispatch:
+  push:
+    paths: [UPSTREAM_COMMIT, .github/workflows/fetch-upstream.yml]
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Copy source
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          COMMIT=$(cat UPSTREAM_COMMIT)
+          git init -q src && cd src
+          git fetch -q --depth 1 https://codeberg.org/Freeyourgadget/Gadgetbridge.git "$COMMIT"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          rm -rf .git .github
+          git init -q -b upstream
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A -f
+          git commit -q -m "Gadgetbridge source at $COMMIT"
+          git push -q -f "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY.git" upstream
