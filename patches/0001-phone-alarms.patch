@@ -1,8 +1,8 @@
 From 644a2b6c615424a756ebcbb664b86547fef907d9 Mon Sep 17 00:00:00 2001
 From: NedasR <129998724+NedasR@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 21:34:16 +0200
-Subject: [PATCH] Ring the band for Samsung Clock alarms, with stop and snooze
- both ways
+Subject: [PATCH 1/2] Ring the band for Samsung Clock alarms, with stop and
+ snooze both ways
 
 ---
  .../src/main/proto/xiaomi/wear_clock.proto    |  14 ++
@@ -406,6 +406,126 @@ index 0000000..65bf2b3
 +    <string translatable="false" name="about_description">A personal version of Gadgetbridge that connects Samsung Clock alarms with the Xiaomi Smart Band 10 Pro. Unofficial, not supported by the Gadgetbridge project.</string>
 +    <string translatable="false" name="gadgetbridge_running">Nedas Band running</string>
 +</resources>
+-- 
+2.43.0
+
+
+From ec495edc502757ad509bba3f093bf341c35120b7 Mon Sep 17 00:00:00 2001
+From: NedasR <129998724+NedasR@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 22:07:33 +0200
+Subject: [PATCH 2/2] Stop and snooze Samsung Clock with its own messages,
+ which work on a locked phone
+
+---
+ app/build.gradle.kts                          |  2 +-
+ app/src/main/AndroidManifest.xml              |  2 +
+ .../externalevents/PhoneAlarmBridge.java      | 54 +++++++++----------
+ 3 files changed, 28 insertions(+), 30 deletions(-)
+
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 5595413..9570a2d 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -174,7 +174,7 @@ android {
+         create("nedas") {
+             initWith(getByName("release"))
+             applicationIdSuffix = ".nedas"
+-            versionNameSuffix = "-nedas1"
++            versionNameSuffix = "-nedas2"
+             signingConfig = signingConfigs.getByName("debug")
+         }
+     }
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index f3e19ac..79a3f7a 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -85,6 +85,8 @@
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+     <uses-permission android:name="android.permission.REQUEST_COMPANION_RUN_IN_BACKGROUND" />
++    <!-- Needed to send snooze and dismiss to the clock app -->
++    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+     <!-- Snooze and stop in the clock app are activities, and are started while the phone is locked -->
+     <uses-permission android:name="android.permission.REQUEST_COMPANION_START_ACTIVITIES_FROM_BACKGROUND" />
+     <uses-permission android:name="android.permission.REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE" />
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/PhoneAlarmBridge.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/PhoneAlarmBridge.java
+index c6c2a2b..8d64f15 100644
+--- a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/PhoneAlarmBridge.java
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/PhoneAlarmBridge.java
+@@ -46,6 +46,10 @@ public final class PhoneAlarmBridge {
+     private static final String CLOCK = "com.sec.android.app.clockpackage";
+     private static final String RINGING_CHANNEL = "notification_channel_firing_alarm";
+ 
++    /** Samsung Clock listens for these while an alarm rings. They also work on a locked phone. */
++    private static final String CLOCK_STOP = "AlarmStopAlert";
++    private static final String CLOCK_SNOOZE = "AlarmSnooze";
++
+     /** The clock may replace its notification while ringing, so wait before calling it stopped. */
+     private static final long REMOVED_DELAY = 1200;
+     private static final long STOP_CHECK_DELAY = 1500;
+@@ -148,41 +152,33 @@ public final class PhoneAlarmBridge {
+                 LOG.info("Ignoring band action {} for alarm {}, current={}, ringing={}", action, alarmId, id, ringing != null);
+                 return;
+             }
+-            if (action == ACTION_SNOOZE) {
+-                endedByBand = true;
+-                start(context, new Intent(AlarmClock.ACTION_SNOOZE_ALARM));
+-            } else if (action == ACTION_STOP) {
+-                endedByBand = true;
+-                stop(context);
++            if (action != ACTION_SNOOZE && action != ACTION_STOP) {
++                return;
+             }
++            endedByBand = true;
++            final boolean snooze = action == ACTION_SNOOZE;
++            context.sendBroadcast(new Intent(snooze ? CLOCK_SNOOZE : CLOCK_STOP).setPackage(CLOCK));
++            final int endedId = id;
++            handler.postDelayed(() -> {
++                if (ringing != null && id == endedId) {
++                    fallback(context, snooze);
++                }
++            }, REMOVED_DELAY + STOP_CHECK_DELAY);
+         });
+     }
+ 
+-    private void stop(final Context context) {
+-        final Notification n = ringing.getNotification();
+-        if (n.contentIntent != null) {
+-            try {
+-                // "Tap to dismiss": exactly this alarm, so no other alarm can be hit
+-                n.contentIntent.send();
+-            } catch (final Exception e) {
+-                LOG.warn("Tapping the alarm notification failed", e);
+-            }
+-        }
+-        handler.postDelayed(() -> {
+-            if (ringing != null && endedByBand) {
+-                LOG.info("Alarm still rings, using the dismiss command");
+-                // While an alarm rings, "next" means the ringing one
+-                start(context, new Intent(AlarmClock.ACTION_DISMISS_ALARM)
+-                        .putExtra(AlarmClock.EXTRA_ALARM_SEARCH_MODE, AlarmClock.ALARM_SEARCH_MODE_NEXT));
+-            }
+-        }, STOP_CHECK_DELAY);
+-    }
+-
+-    private static void start(final Context context, final Intent intent) {
++    /** Only acts on the ringing alarm. "Dismiss the next alarm" is not used, as it could hit another one. */
++    private void fallback(final Context context, final boolean snooze) {
++        LOG.warn("Phone alarm {} still rings, trying the other way, snooze={}", id, snooze);
+         try {
+-            context.startActivity(intent.setPackage(CLOCK).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
++            if (snooze) {
++                context.startActivity(new Intent(AlarmClock.ACTION_SNOOZE_ALARM)
++                        .setPackage(CLOCK).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
++            } else if (ringing.getNotification().contentIntent != null) {
++                ringing.getNotification().contentIntent.send();
++            }
+         } catch (final Exception e) {
+-            LOG.error("Clock did not accept {}", intent.getAction(), e);
++            LOG.error("Clock did not accept the request", e);
+         }
+     }
+ 
 -- 
 2.43.0
 
