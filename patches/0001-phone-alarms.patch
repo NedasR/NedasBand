@@ -1,0 +1,411 @@
+From 644a2b6c615424a756ebcbb664b86547fef907d9 Mon Sep 17 00:00:00 2001
+From: NedasR <129998724+NedasR@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 21:34:16 +0200
+Subject: [PATCH] Ring the band for Samsung Clock alarms, with stop and snooze
+ both ways
+
+---
+ .../src/main/proto/xiaomi/wear_clock.proto    |  14 ++
+ app/build.gradle.kts                          |   8 +
+ app/src/main/AndroidManifest.xml              |   2 +
+ .../externalevents/NotificationListener.java  |   5 +
+ .../externalevents/PhoneAlarmBridge.java      | 201 ++++++++++++++++++
+ .../services/XiaomiScheduleService.java       |  38 +++-
+ app/src/nedas/res/values/strings.xml          |   9 +
+ 7 files changed, 276 insertions(+), 1 deletion(-)
+ create mode 100644 app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/PhoneAlarmBridge.java
+ create mode 100644 app/src/nedas/res/values/strings.xml
+
+diff --git a/GBProtobufGenerator/src/main/proto/xiaomi/wear_clock.proto b/GBProtobufGenerator/src/main/proto/xiaomi/wear_clock.proto
+index b5889d7..7befb8c 100644
+--- a/GBProtobufGenerator/src/main/proto/xiaomi/wear_clock.proto
++++ b/GBProtobufGenerator/src/main/proto/xiaomi/wear_clock.proto
+@@ -34,10 +34,24 @@ message Schedule {
+   // 17, 17
+   optional ReminderInfo editReminder = 15;
+ 
++  // 17, 16 both ways: an alarm of the phone's clock app is ringing, was stopped or was snoozed
++  optional PhoneAlarmEvent phoneAlarm = 16;
++
+   // 17, 18
+   optional ReminderDelete deleteReminder = 17;
+ }
+ 
++message PhoneAlarmEvent {
++  optional uint32 action = 1; // 0 ring, 1 stop, 2 snooze
++  optional PhoneAlarm alarm = 2;
++}
++
++message PhoneAlarm {
++  optional uint32 id = 1;
++  optional uint32 time = 2; // seconds since epoch
++  optional string label = 3;
++}
++
+ message Alarms {
+   optional uint32 maxAlarms = 2; // 10
+   optional uint32 unknown3 = 3; // 0
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 1c7289b..5595413 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -169,6 +169,14 @@ android {
+             applicationIdSuffix = ".nightly_nopebble"
+             signingConfig = nightlySigning
+         }
++
++        // Personal build that installs next to the official app. Signed again after the build.
++        create("nedas") {
++            initWith(getByName("release"))
++            applicationIdSuffix = ".nedas"
++            versionNameSuffix = "-nedas1"
++            signingConfig = signingConfigs.getByName("debug")
++        }
+     }
+ }
+ 
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 2ef19cc..f3e19ac 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -85,6 +85,8 @@
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+     <uses-permission android:name="android.permission.REQUEST_COMPANION_RUN_IN_BACKGROUND" />
++    <!-- Snooze and stop in the clock app are activities, and are started while the phone is locked -->
++    <uses-permission android:name="android.permission.REQUEST_COMPANION_START_ACTIVITIES_FROM_BACKGROUND" />
+     <uses-permission android:name="android.permission.REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE" />
+ 
+     <!-- Used for reverse find device -->
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/NotificationListener.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/NotificationListener.java
+index b896fe9..a91ea69 100644
+--- a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/NotificationListener.java
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/NotificationListener.java
+@@ -374,6 +374,9 @@ public class NotificationListener extends NotificationListenerService {
+ 
+         if (isServiceNotRunningAndShouldIgnoreNotifications()) return;
+ 
++        // Before the screen-on and app filters: a ringing alarm always goes to the band
++        if (PhoneAlarmBridge.get().onNotificationPosted(getApplicationContext(), sbn)) return;
++
+         final GBPrefs prefs = GBApplication.getPrefs();
+         final CompiledNotificationAppConfig appConfig = NotificationAppRepository.INSTANCE.get(sbn.getPackageName());
+         final NotificationSettings settings = NotificationAppRules.INSTANCE.resolveSettings(
+@@ -1016,6 +1019,8 @@ public class NotificationListener extends NotificationListenerService {
+ 
+         if (isServiceNotRunningAndShouldIgnoreNotifications()) return;
+ 
++        if (PhoneAlarmBridge.get().onNotificationRemoved(sbn)) return;
++
+         final GBPrefs prefs = GBApplication.getPrefs();
+         final CompiledNotificationAppConfig appConfig = NotificationAppRepository.INSTANCE.get(sbn.getPackageName());
+         final NotificationSettings settings = NotificationAppRules.INSTANCE.resolveSettings(
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/PhoneAlarmBridge.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/PhoneAlarmBridge.java
+new file mode 100644
+index 0000000..c6c2a2b
+--- /dev/null
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/PhoneAlarmBridge.java
+@@ -0,0 +1,201 @@
++/*  Copyright (C) 2026 Nedas Rimkus
++
++    This file is part of Gadgetbridge.
++
++    Gadgetbridge is free software: you can redistribute it and/or modify
++    it under the terms of the GNU Affero General Public License as published
++    by the Free Software Foundation, either version 3 of the License, or
++    (at your option) any later version.
++
++    Gadgetbridge is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU Affero General Public License for more details.
++
++    You should have received a copy of the GNU Affero General Public License
++    along with this program.  If not, see <https://www.gnu.org/licenses/>. */
++package nodomain.freeyourgadget.gadgetbridge.externalevents;
++
++import android.app.Notification;
++import android.content.Context;
++import android.content.Intent;
++import android.os.Build;
++import android.os.Handler;
++import android.os.Looper;
++import android.provider.AlarmClock;
++import android.service.notification.StatusBarNotification;
++
++import androidx.annotation.RequiresApi;
++
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++
++/**
++ * Rings the band while a Samsung Clock alarm rings, and passes stop and snooze both ways.
++ * <p>
++ * Samsung Clock does not announce its alarms, so a ringing alarm is recognised by its
++ * notification. All state is only touched on the main thread.
++ */
++public final class PhoneAlarmBridge {
++    private static final Logger LOG = LoggerFactory.getLogger(PhoneAlarmBridge.class);
++
++    public static final int ACTION_RING = 0;
++    public static final int ACTION_STOP = 1;
++    public static final int ACTION_SNOOZE = 2;
++
++    private static final String CLOCK = "com.sec.android.app.clockpackage";
++    private static final String RINGING_CHANNEL = "notification_channel_firing_alarm";
++
++    /** The clock may replace its notification while ringing, so wait before calling it stopped. */
++    private static final long REMOVED_DELAY = 1200;
++    private static final long STOP_CHECK_DELAY = 1500;
++
++    /** A connected band that can show phone alarms. */
++    public interface Band {
++        boolean isBandReady();
++
++        void sendPhoneAlarm(int action, int id, long timeMillis, String label);
++    }
++
++    private static final PhoneAlarmBridge INSTANCE = new PhoneAlarmBridge();
++
++    public static PhoneAlarmBridge get() {
++        return INSTANCE;
++    }
++
++    private final Handler handler = new Handler(Looper.getMainLooper());
++    private Band band;
++    private StatusBarNotification ringing;
++    private int id;
++    private long since;
++    /** Set once the band's buttons were used, so the band is not told to stop a second time. */
++    private boolean endedByBand;
++
++    private final Runnable ended = () -> {
++        if (ringing == null) {
++            return;
++        }
++        LOG.info("Phone alarm {} is over, endedByBand={}", id, endedByBand);
++        ringing = null;
++        if (!endedByBand) {
++            send(ACTION_STOP);
++        }
++    };
++
++    private PhoneAlarmBridge() {
++    }
++
++    @RequiresApi(Build.VERSION_CODES.O)
++    private static boolean isRinging(final StatusBarNotification sbn) {
++        final String channel = sbn.getNotification().getChannelId();
++        return channel != null && channel.startsWith(RINGING_CHANNEL);
++    }
++
++    /** @return true if this was a ringing alarm and needs no further handling */
++    public boolean onNotificationPosted(final Context context, final StatusBarNotification sbn) {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !CLOCK.equals(sbn.getPackageName())) {
++            return false;
++        }
++        final Notification n = sbn.getNotification();
++        LOG.info("Clock notification: id={}, channel={}, category={}, flags={}, fullScreen={}, actions={}, content={}",
++                sbn.getId(), n.getChannelId(), n.category, Integer.toHexString(n.flags), n.fullScreenIntent != null,
++                n.actions == null ? 0 : n.actions.length, n.contentIntent);
++        if (!isRinging(sbn)) {
++            return false;
++        }
++        handler.post(() -> {
++            handler.removeCallbacks(ended);
++            final boolean isNew = ringing == null;
++            ringing = sbn;
++            if (isNew) {
++                since = System.currentTimeMillis();
++                id = (int) (since / 1000 % 1_000_000) + 1;
++                endedByBand = false;
++                send(ACTION_RING);
++            }
++        });
++        return true;
++    }
++
++    /** @return true if this was the ringing alarm */
++    public boolean onNotificationRemoved(final StatusBarNotification sbn) {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !CLOCK.equals(sbn.getPackageName()) || !isRinging(sbn)) {
++            return false;
++        }
++        handler.post(() -> {
++            if (ringing != null && ringing.getKey().equals(sbn.getKey())) {
++                handler.removeCallbacks(ended);
++                handler.postDelayed(ended, REMOVED_DELAY);
++            }
++        });
++        return true;
++    }
++
++    /** The band has (re)connected. If the phone is ringing right now, the band joins in. */
++    public void onBandReady(final Band newBand) {
++        handler.post(() -> band = newBand);
++        handler.postDelayed(() -> {
++            if (ringing != null && !endedByBand) {
++                send(ACTION_RING);
++            }
++        }, 3000);
++    }
++
++    /** Stop or snooze was pressed on the band. */
++    public void onBandAction(final Context context, final int alarmId, final int action) {
++        handler.post(() -> {
++            if (ringing == null || endedByBand || alarmId != id) {
++                LOG.info("Ignoring band action {} for alarm {}, current={}, ringing={}", action, alarmId, id, ringing != null);
++                return;
++            }
++            if (action == ACTION_SNOOZE) {
++                endedByBand = true;
++                start(context, new Intent(AlarmClock.ACTION_SNOOZE_ALARM));
++            } else if (action == ACTION_STOP) {
++                endedByBand = true;
++                stop(context);
++            }
++        });
++    }
++
++    private void stop(final Context context) {
++        final Notification n = ringing.getNotification();
++        if (n.contentIntent != null) {
++            try {
++                // "Tap to dismiss": exactly this alarm, so no other alarm can be hit
++                n.contentIntent.send();
++            } catch (final Exception e) {
++                LOG.warn("Tapping the alarm notification failed", e);
++            }
++        }
++        handler.postDelayed(() -> {
++            if (ringing != null && endedByBand) {
++                LOG.info("Alarm still rings, using the dismiss command");
++                // While an alarm rings, "next" means the ringing one
++                start(context, new Intent(AlarmClock.ACTION_DISMISS_ALARM)
++                        .putExtra(AlarmClock.EXTRA_ALARM_SEARCH_MODE, AlarmClock.ALARM_SEARCH_MODE_NEXT));
++            }
++        }, STOP_CHECK_DELAY);
++    }
++
++    private static void start(final Context context, final Intent intent) {
++        try {
++            context.startActivity(intent.setPackage(CLOCK).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
++        } catch (final Exception e) {
++            LOG.error("Clock did not accept {}", intent.getAction(), e);
++        }
++    }
++
++    private void send(final int action) {
++        if (band == null || !band.isBandReady()) {
++            LOG.info("Band is not connected, action {} not sent", action);
++            return;
++        }
++        String label = "";
++        if (ringing != null) {
++            final CharSequence title = ringing.getNotification().extras.getCharSequence(Notification.EXTRA_TITLE);
++            label = title == null ? "" : title.toString();
++        }
++        band.sendPhoneAlarm(action, id, since, label);
++    }
++}
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleService.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleService.java
+index dd85f13..dd2f979 100644
+--- a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleService.java
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleService.java
+@@ -43,6 +43,7 @@ import nodomain.freeyourgadget.gadgetbridge.deviceevents.GBDeviceEventUpdatePref
+ import nodomain.freeyourgadget.gadgetbridge.entities.DaoSession;
+ import nodomain.freeyourgadget.gadgetbridge.entities.Device;
+ import nodomain.freeyourgadget.gadgetbridge.entities.User;
++import nodomain.freeyourgadget.gadgetbridge.externalevents.PhoneAlarmBridge;
+ import nodomain.freeyourgadget.gadgetbridge.model.Alarm;
+ import nodomain.freeyourgadget.gadgetbridge.model.DeviceService;
+ import nodomain.freeyourgadget.gadgetbridge.model.Reminder;
+@@ -50,6 +51,8 @@ import nodomain.freeyourgadget.gadgetbridge.model.WorldClock;
+ import nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.AlarmDelete;
+ import nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.AlarmDetails;
+ import nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.AlarmInfo;
++import nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.PhoneAlarm;
++import nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.PhoneAlarmEvent;
+ import nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.ReminderDelete;
+ import nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.ReminderDetails;
+ import nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.Reminders;
+@@ -62,7 +65,7 @@ import nodomain.freeyourgadget.gadgetbridge.service.devices.xiaomi.XiaomiPrefere
+ import nodomain.freeyourgadget.gadgetbridge.service.devices.xiaomi.XiaomiSupport;
+ import nodomain.freeyourgadget.gadgetbridge.util.Prefs;
+ 
+-public class XiaomiScheduleService extends AbstractXiaomiService {
++public class XiaomiScheduleService extends AbstractXiaomiService implements PhoneAlarmBridge.Band {
+     private static final Logger LOG = LoggerFactory.getLogger(XiaomiScheduleService.class);
+ 
+     public static final int COMMAND_TYPE = 17;
+@@ -77,6 +80,7 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+     private static final int CMD_WORLD_CLOCKS_SET = 11;
+     private static final int CMD_REMINDERS_GET = 14;
+     private static final int CMD_REMINDERS_CREATE = 15;
++    private static final int CMD_PHONE_ALARM = 16;
+     private static final int CMD_REMINDERS_EDIT = 17;
+     private static final int CMD_REMINDERS_DELETE = 18;
+ 
+@@ -148,6 +152,14 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+                     requestReminders();
+                 }
+                 return;
++            case CMD_PHONE_ALARM:
++                final PhoneAlarmEvent event = cmd.getSchedule().getPhoneAlarm();
++                LOG.info("Phone alarm event from band: action={}, id={}, status={}",
++                        event.getAction(), event.getAlarm().getId(), cmd.getStatus());
++                if (cmd.getSchedule().hasPhoneAlarm()) {
++                    PhoneAlarmBridge.get().onBandAction(getSupport().getContext(), event.getAlarm().getId(), event.getAction());
++                }
++                return;
+         }
+ 
+         LOG.warn("Unknown schedule command {}", cmd.getSubtype());
+@@ -166,6 +178,30 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+         requestReminders();
+         requestWorldClocks();
+         getSupport().sendCommand("get sleep mode", COMMAND_TYPE, CMD_SLEEP_MODE_GET);
++        PhoneAlarmBridge.get().onBandReady(this);
++    }
++
++    @Override
++    public boolean isBandReady() {
++        return getSupport().getDevice() != null && getSupport().getDevice().isInitialized();
++    }
++
++    @Override
++    public void sendPhoneAlarm(final int action, final int id, final long timeMillis, final String label) {
++        final PhoneAlarm.Builder alarm = PhoneAlarm.newBuilder().setId(id);
++        if (action == PhoneAlarmBridge.ACTION_RING) {
++            alarm.setTime((int) (timeMillis / 1000)).setLabel(label);
++        }
++        LOG.info("Sending phone alarm event: action={}, id={}", action, id);
++        getSupport().sendCommand(
++                "phone alarm action " + action,
++                XiaomiProto.Command.newBuilder()
++                        .setType(COMMAND_TYPE)
++                        .setSubtype(CMD_PHONE_ALARM)
++                        .setSchedule(Schedule.newBuilder().setPhoneAlarm(
++                                PhoneAlarmEvent.newBuilder().setAction(action).setAlarm(alarm)))
++                        .build()
++        );
+     }
+ 
+     @Override
+diff --git a/app/src/nedas/res/values/strings.xml b/app/src/nedas/res/values/strings.xml
+new file mode 100644
+index 0000000..65bf2b3
+--- /dev/null
++++ b/app/src/nedas/res/values/strings.xml
+@@ -0,0 +1,9 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string translatable="false" name="pebble_content_provider">com.getpebble.android.nedas.provider</string>
++    <string translatable="false" name="app_name">Nedas Band</string>
++    <string translatable="false" name="title_activity_controlcenter">Nedas Band</string>
++    <string translatable="false" name="about_activity_title">About Nedas Band</string>
++    <string translatable="false" name="about_description">A personal version of Gadgetbridge that connects Samsung Clock alarms with the Xiaomi Smart Band 10 Pro. Unofficial, not supported by the Gadgetbridge project.</string>
++    <string translatable="false" name="gadgetbridge_running">Nedas Band running</string>
++</resources>
+-- 
+2.43.0
+

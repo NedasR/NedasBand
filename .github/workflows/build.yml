@@ -1,0 +1,54 @@
+# Applies patches/ to the Gadgetbridge source and builds the app.
+# The result goes to the "apk" branch. It carries a throwaway signature and is signed again before use.
+name: Build app
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["patches/**", .github/workflows/build.yml]
+permissions:
+  contents: write
+concurrency:
+  group: build
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: upstream
+          path: gb
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Apply patches
+        run: |
+          cd gb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git am ../patches/*.patch
+          chmod +x gradlew
+      - name: Build
+        run: |
+          cd gb
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          set -o pipefail
+          ./gradlew --no-daemon :app:assembleMainlineNedas 2>&1 | tee ../build.log
+      - name: Publish result
+        if: always()
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          mkdir out && cd out
+          tail -n 400 ../build.log > build-log.txt || echo "no build log" > build-log.txt
+          cp ../gb/app/build/outputs/apk/mainline/nedas/*.apk NedasBand-unsigned.apk || true
+          echo "$GITHUB_SHA ${{ job.status }}" > status.txt
+          git init -q -b apk
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A && git commit -q -m "Build of $GITHUB_SHA: ${{ job.status }}"
+          git push -q -f "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY.git" apk
