@@ -1,0 +1,390 @@
+From 43cb8441592921ee4b58182c4f8de74b9c982a22 Mon Sep 17 00:00:00 2001
+From: NedasR <129998724+NedasR@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 04:19:40 +0200
+Subject: [PATCH] Get the weather from Open-Meteo every hour and send it to the
+ band
+
+---
+ app/build.gradle.kts                          |   2 +-
+ app/src/main/AndroidManifest.xml              |   4 +-
+ .../externalevents/OnlineWeather.java         | 318 ++++++++++++++++++
+ .../xiaomi/services/XiaomiWeatherService.java |   3 +
+ 4 files changed, 324 insertions(+), 3 deletions(-)
+ create mode 100644 app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/OnlineWeather.java
+
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 9570a2d..a6687ea 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -174,7 +174,7 @@ android {
+         create("nedas") {
+             initWith(getByName("release"))
+             applicationIdSuffix = ".nedas"
+-            versionNameSuffix = "-nedas2"
++            versionNameSuffix = "-nedas3"
+             signingConfig = signingConfigs.getByName("debug")
+         }
+     }
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 79a3f7a..77b3fe1 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -56,8 +56,8 @@
+     <uses-permission android:name="nz.eloque.foss_wallet.READ_CARDS"/>
+     <uses-permission android:name="nz.eloque.foss_wallet.dev.READ_CARDS"/>
+ 
+-    <!-- Make sure we don't get the INTERNET permission even when a dependency requires it -->
+-    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
++    <!-- Nedas Band: used by OnlineWeather to get the weather -->
++    <uses-permission android:name="android.permission.INTERNET" />
+ 
+     <!-- Internet Helper -->
+     <uses-permission android:name="nodomain.freeyourgadget.internethelper.INTERNET"/>
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/OnlineWeather.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/OnlineWeather.java
+new file mode 100644
+index 0000000..c032ae9
+--- /dev/null
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/OnlineWeather.java
+@@ -0,0 +1,318 @@
++/*  Copyright (C) 2026 Nedas Rimkus
++
++    This file is part of Gadgetbridge.
++
++    Gadgetbridge is free software: you can redistribute it and/or modify
++    it under the terms of the GNU Affero General Public License as published
++    by the Free Software Foundation, either version 3 of the License, or
++    (at your option) any later version.
++
++    Gadgetbridge is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU Affero General Public License for more details.
++
++    You should have received a copy of the GNU Affero General Public License
++    along with this program.  If not, see <https://www.gnu.org/licenses/>. */
++package nodomain.freeyourgadget.gadgetbridge.externalevents;
++
++import android.annotation.SuppressLint;
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.location.Address;
++import android.location.Geocoder;
++import android.location.Location;
++import android.location.LocationManager;
++
++import androidx.annotation.NonNull;
++import androidx.work.Constraints;
++import androidx.work.ExistingPeriodicWorkPolicy;
++import androidx.work.ExistingWorkPolicy;
++import androidx.work.NetworkType;
++import androidx.work.OneTimeWorkRequest;
++import androidx.work.PeriodicWorkRequest;
++import androidx.work.WorkManager;
++import androidx.work.Worker;
++import androidx.work.WorkerParameters;
++
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.net.HttpURLConnection;
++import java.net.URL;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++import java.util.concurrent.TimeUnit;
++
++import nodomain.freeyourgadget.gadgetbridge.GBApplication;
++import nodomain.freeyourgadget.gadgetbridge.model.WeatherSpec;
++import nodomain.freeyourgadget.gadgetbridge.model.weather.Weather;
++import nodomain.freeyourgadget.gadgetbridge.service.DeviceCommunicationService;
++
++/**
++ * Gets the weather from Open-Meteo once an hour, and when a band connects with old weather.
++ * Only a position rounded to 0.1 degrees (about 10 km) is sent.
++ */
++public class OnlineWeather extends Worker {
++    private static final Logger LOG = LoggerFactory.getLogger(OnlineWeather.class);
++
++    private static final String PREFS = "online_weather";
++    private static final long FRESH_SECONDS = 30 * 60;
++    private static final double DEFAULT_LAT = 54.7;
++    private static final double DEFAULT_LON = 25.3;
++    private static final String DEFAULT_NAME = "Vilnius";
++
++    public OnlineWeather(@NonNull final Context context, @NonNull final WorkerParameters params) {
++        super(context, params);
++    }
++
++    /** Called when a band has connected. */
++    public static void onBandConnected(final Context context) {
++        try {
++            final Constraints online = new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build();
++            final WorkManager manager = WorkManager.getInstance(context);
++            manager.enqueueUniquePeriodicWork("online_weather", ExistingPeriodicWorkPolicy.KEEP,
++                    new PeriodicWorkRequest.Builder(OnlineWeather.class, 1, TimeUnit.HOURS)
++                            .setConstraints(online).build());
++            final WeatherSpec known = Weather.getWeatherSpec();
++            if (known == null || System.currentTimeMillis() / 1000 - known.getTimestamp() > FRESH_SECONDS) {
++                manager.enqueueUniqueWork("online_weather_now", ExistingWorkPolicy.KEEP,
++                        new OneTimeWorkRequest.Builder(OnlineWeather.class).setConstraints(online).build());
++            }
++        } catch (final Exception e) {
++            LOG.error("Could not schedule the weather", e);
++        }
++    }
++
++    @NonNull
++    @Override
++    public Result doWork() {
++        final Context context = getApplicationContext();
++        try {
++            final SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
++            double lat = prefs.getFloat("lat", (float) DEFAULT_LAT);
++            double lon = prefs.getFloat("lon", (float) DEFAULT_LON);
++            final Location location = lastLocation(context);
++            if (location != null) {
++                lat = location.getLatitude();
++                lon = location.getLongitude();
++            }
++            lat = Math.round(lat * 10) / 10.0;
++            lon = Math.round(lon * 10) / 10.0;
++            final String name = placeName(context, prefs, lat, lon);
++
++            final String url = String.format(Locale.ROOT, "https://api.open-meteo.com/v1/forecast?latitude=%.1f&longitude=%.1f"
++                    + "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m"
++                    + "&hourly=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,wind_direction_10m,uv_index,precipitation_probability"
++                    + "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,precipitation_probability_max,wind_speed_10m_max,wind_direction_10m_dominant"
++                    + "&timeformat=unixtime&timezone=auto&forecast_days=7", lat, lon);
++            final WeatherSpec spec = parse(new JSONObject(download(url)), System.currentTimeMillis() / 1000);
++            spec.setLocation(name);
++            spec.setLatitude((float) lat);
++            spec.setLongitude((float) lon);
++            spec.setIsCurrentLocation(1);
++
++            final ArrayList<WeatherSpec> specs = new ArrayList<>();
++            specs.add(spec);
++            Weather.setWeatherSpec(specs);
++            LOG.info("Got online weather, {} days, {} hours", spec.getForecasts().size(), spec.getHourly().size());
++            if (DeviceCommunicationService.isRunning(context)) {
++                GBApplication.deviceService().onSendWeather();
++            }
++            return Result.success();
++        } catch (final Exception e) {
++            LOG.warn("Could not get the weather", e);
++            return getRunAttemptCount() < 4 ? Result.retry() : Result.failure();
++        }
++    }
++
++    @SuppressLint("MissingPermission")
++    private static Location lastLocation(final Context context) {
++        Location best = null;
++        try {
++            final LocationManager manager = (LocationManager) context.getSystemService(Context.LOCATION_SERVICE);
++            for (final String provider : manager.getAllProviders()) {
++                try {
++                    final Location l = manager.getLastKnownLocation(provider);
++                    if (l != null && (best == null || l.getTime() > best.getTime())) {
++                        best = l;
++                    }
++                } catch (final SecurityException | IllegalArgumentException e) {
++                    LOG.debug("No position from {}", provider);
++                }
++            }
++        } catch (final Exception e) {
++            LOG.warn("No position", e);
++        }
++        return best;
++    }
++
++    /** The name is kept until the rounded position changes. */
++    @SuppressWarnings("deprecation")
++    private static String placeName(final Context context, final SharedPreferences prefs, final double lat, final double lon) {
++        final String known = prefs.getString("name", null);
++        if (known != null && Math.abs(prefs.getFloat("lat", 0) - lat) < 0.01 && Math.abs(prefs.getFloat("lon", 0) - lon) < 0.01) {
++            return known;
++        }
++        String name = null;
++        try {
++            final List<Address> found = new Geocoder(context, Locale.getDefault()).getFromLocation(lat, lon, 1);
++            if (found != null && !found.isEmpty()) {
++                final Address a = found.get(0);
++                name = a.getLocality() != null ? a.getLocality() : a.getSubAdminArea() != null ? a.getSubAdminArea() : a.getAdminArea();
++            }
++        } catch (final Exception e) {
++            LOG.warn("No place name", e);
++        }
++        if (name == null) {
++            return Math.abs(lat - DEFAULT_LAT) < 0.15 && Math.abs(lon - DEFAULT_LON) < 0.25 ? DEFAULT_NAME
++                    : String.format(Locale.ROOT, "%.1f, %.1f", lat, lon);
++        }
++        prefs.edit().putFloat("lat", (float) lat).putFloat("lon", (float) lon).putString("name", name).apply();
++        return name;
++    }
++
++    private static String download(final String address) throws IOException {
++        final HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
++        connection.setConnectTimeout(15000);
++        connection.setReadTimeout(15000);
++        try {
++            if (connection.getResponseCode() != 200) {
++                throw new IOException("Weather server answered " + connection.getResponseCode());
++            }
++            try (InputStream in = connection.getInputStream()) {
++                final ByteArrayOutputStream out = new ByteArrayOutputStream();
++                final byte[] buffer = new byte[8192];
++                int n;
++                while ((n = in.read(buffer)) > 0) {
++                    out.write(buffer, 0, n);
++                }
++                return new String(out.toByteArray(), StandardCharsets.UTF_8);
++            }
++        } finally {
++            connection.disconnect();
++        }
++    }
++
++    static WeatherSpec parse(final JSONObject json, final long now) throws JSONException {
++        final JSONObject current = json.getJSONObject("current");
++        final JSONObject daily = json.getJSONObject("daily");
++        final JSONObject hourly = json.getJSONObject("hourly");
++        final WeatherSpec spec = new WeatherSpec();
++        spec.setTimestamp((int) now);
++        spec.setCurrentTemp(kelvin(current.getDouble("temperature_2m")));
++        spec.setFeelsLikeTemp(kelvin(current.optDouble("apparent_temperature", current.getDouble("temperature_2m"))));
++        spec.setCurrentConditionCode(condition(current.getInt("weather_code")));
++        spec.setCurrentCondition(text(current.getInt("weather_code")));
++        spec.setCurrentHumidity(current.optInt("relative_humidity_2m"));
++        spec.setCloudCover(current.optInt("cloud_cover"));
++        spec.setPressure((float) current.optDouble("pressure_msl", 0));
++        spec.setWindSpeed((float) current.optDouble("wind_speed_10m", 0));
++        spec.setWindDirection(current.optInt("wind_direction_10m") % 360);
++
++        final JSONArray days = daily.getJSONArray("time");
++        for (int i = 0; i < days.length(); i++) {
++            if (daily.getJSONArray("temperature_2m_max").isNull(i) || daily.getJSONArray("temperature_2m_min").isNull(i)) {
++                continue;
++            }
++            final int max = kelvin(daily.getJSONArray("temperature_2m_max").getDouble(i));
++            final int min = kelvin(daily.getJSONArray("temperature_2m_min").getDouble(i));
++            final int sunrise = daily.getJSONArray("sunrise").optInt(i);
++            final int sunset = daily.getJSONArray("sunset").optInt(i);
++            final int rain = daily.getJSONArray("precipitation_probability_max").optInt(i);
++            if (i == 0) {
++                spec.setTodayMaxTemp(max);
++                spec.setTodayMinTemp(min);
++                spec.setSunRise(sunrise);
++                spec.setSunSet(sunset);
++                spec.setPrecipProbability(rain);
++                continue;
++            }
++            final WeatherSpec.Daily day = new WeatherSpec.Daily();
++            day.setMaxTemp(max);
++            day.setMinTemp(min);
++            day.setSunRise(sunrise);
++            day.setSunSet(sunset);
++            day.setPrecipProbability(rain);
++            day.setConditionCode(condition(daily.getJSONArray("weather_code").optInt(i)));
++            day.setUvIndex((float) daily.getJSONArray("uv_index_max").optDouble(i, 0));
++            day.setWindSpeed((float) daily.getJSONArray("wind_speed_10m_max").optDouble(i, 0));
++            day.setWindDirection(daily.getJSONArray("wind_direction_10m_dominant").optInt(i) % 360);
++            spec.getForecasts().add(day);
++        }
++
++        final JSONArray hours = hourly.getJSONArray("time");
++        for (int i = 0; i < hours.length() && spec.getHourly().size() < 24; i++) {
++            final long time = hours.getLong(i);
++            if (time <= now - 3600 || hourly.getJSONArray("temperature_2m").isNull(i)) {
++                continue;
++            }
++            final WeatherSpec.Hourly hour = new WeatherSpec.Hourly();
++            hour.setTimestamp((int) time);
++            hour.setTemp(kelvin(hourly.getJSONArray("temperature_2m").getDouble(i)));
++            hour.setConditionCode(condition(hourly.getJSONArray("weather_code").optInt(i)));
++            hour.setHumidity(hourly.getJSONArray("relative_humidity_2m").optInt(i));
++            hour.setWindSpeed((float) hourly.getJSONArray("wind_speed_10m").optDouble(i, 0));
++            hour.setWindDirection(hourly.getJSONArray("wind_direction_10m").optInt(i) % 360);
++            hour.setUvIndex((float) hourly.getJSONArray("uv_index").optDouble(i, 0));
++            hour.setPrecipProbability(hourly.getJSONArray("precipitation_probability").optInt(i));
++            if (spec.getHourly().isEmpty()) {
++                spec.setUvIndex(hour.getUvIndex());
++            }
++            spec.getHourly().add(hour);
++        }
++        return spec;
++    }
++
++    private static int kelvin(final double celsius) {
++        return (int) Math.round(celsius) + 273;
++    }
++
++    /** WMO weather code to the OpenWeatherMap code that Gadgetbridge uses. */
++    static int condition(final int wmo) {
++        switch (wmo) {
++            case 0: return 800;
++            case 1: return 801;
++            case 2: return 802;
++            case 3: return 804;
++            case 45: case 48: return 741;
++            case 51: return 300;
++            case 53: return 301;
++            case 55: return 302;
++            case 56: case 57: case 66: case 67: return 511;
++            case 61: return 500;
++            case 63: return 501;
++            case 65: return 502;
++            case 71: case 77: case 85: return 600;
++            case 73: return 601;
++            case 75: case 86: return 602;
++            case 80: return 520;
++            case 81: return 521;
++            case 82: return 522;
++            case 95: return 211;
++            case 96: case 99: return 202;
++            default: return 804;
++        }
++    }
++
++    private static String text(final int wmo) {
++        if (wmo <= 1) return "Clear";
++        if (wmo == 2) return "Partly cloudy";
++        if (wmo == 3) return "Cloudy";
++        if (wmo <= 48) return "Fog";
++        if (wmo <= 57) return "Drizzle";
++        if (wmo <= 67) return "Rain";
++        if (wmo <= 77) return "Snow";
++        if (wmo <= 82) return "Showers";
++        if (wmo <= 86) return "Snow showers";
++        return "Thunderstorm";
++    }
++}
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiWeatherService.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiWeatherService.java
+index 6cedcef..c44883a 100644
+--- a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiWeatherService.java
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiWeatherService.java
+@@ -37,6 +37,7 @@ import java.util.Set;
+ import nodomain.freeyourgadget.gadgetbridge.GBApplication;
+ import nodomain.freeyourgadget.gadgetbridge.activities.SettingsActivity;
+ import nodomain.freeyourgadget.gadgetbridge.devices.xiaomi.XiaomiWeatherConditions;
++import nodomain.freeyourgadget.gadgetbridge.externalevents.OnlineWeather;
+ import nodomain.freeyourgadget.gadgetbridge.model.TemperatureUnit;
+ import nodomain.freeyourgadget.gadgetbridge.model.weather.Weather;
+ import nodomain.freeyourgadget.gadgetbridge.model.WeatherSpec;
+@@ -96,6 +97,8 @@ public class XiaomiWeatherService extends AbstractXiaomiService {
+         // determine whether multiple weather locations are supported by device
+         // device should respond with status 1 if unsupported, we will then send cached weather
+         getSupport().sendCommand("get weather locations", COMMAND_TYPE, CMD_GET_LOCATIONS);
++
++        OnlineWeather.onBandConnected(getSupport().getContext());
+     }
+ 
+     @Override
+-- 
+2.43.0
+
