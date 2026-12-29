@@ -1,0 +1,94 @@
+From 3386d19a056282b09a401d160a91e737d015a47d Mon Sep 17 00:00:00 2001
+From: NedasR <129998724+NedasR@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 04:38:14 +0200
+Subject: [PATCH] Read the sleep files of the Smart Band 10 Pro (version 6)
+
+---
+ app/build.gradle.kts                          |  2 +-
+ .../activity/impl/SleepDetailsParser.java     | 21 +++++++++++++++----
+ 2 files changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index a6687ea..607690c 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -174,7 +174,7 @@ android {
+         create("nedas") {
+             initWith(getByName("release"))
+             applicationIdSuffix = ".nedas"
+-            versionNameSuffix = "-nedas3"
++            versionNameSuffix = "-nedas4"
+             signingConfig = signingConfigs.getByName("debug")
+         }
+     }
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/activity/impl/SleepDetailsParser.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/activity/impl/SleepDetailsParser.java
+index b25e59c..7afb5f4 100644
+--- a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/activity/impl/SleepDetailsParser.java
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/activity/impl/SleepDetailsParser.java
+@@ -65,6 +65,10 @@ public class SleepDetailsParser extends XiaomiActivityParser {
+             case 5:
+                 headerSize = 2;
+                 break;
++            case 6:
++                // Smart Band 10 Pro, FW 3.201.026
++                headerSize = 3;
++                break;
+             default:
+                 LOG.warn("Unknown sleep details version {}", fileId.getVersion());
+                 return false;
+@@ -94,7 +98,8 @@ public class SleepDetailsParser extends XiaomiActivityParser {
+ 
+         int sleepQuality = -1;
+         if (fileId.getVersion() >= 4) {
+-            if (validData(header, headerIdx)) {
++            // in v6 this byte was present even though its bit was not set
++            if (fileId.getVersion() >= 6 || validData(header, headerIdx)) {
+                 sleepQuality = buf.get() & 0xff;
+             }
+             headerIdx++;
+@@ -136,8 +141,12 @@ public class SleepDetailsParser extends XiaomiActivityParser {
+             headerIdx += 5;
+         }
+ 
++        // The sample blocks of v6 are laid out differently and are not needed: the packets with the
++        // sleep stages are found by their preamble
++        final boolean hasKnownSampleBlocks = fileId.getVersion() < 6;
++
+         // Heart rate samples
+-        if (validData(header, headerIdx)) {
++        if (hasKnownSampleBlocks && validData(header, headerIdx)) {
+             LOG.debug("Heart rate samples from offset {}", Integer.toHexString(buf.position()));
+             final int unit = buf.getShort(); // Time unit (i.e sample rate)
+             final int count = buf.getShort();
+@@ -156,7 +165,7 @@ public class SleepDetailsParser extends XiaomiActivityParser {
+         headerIdx++;
+ 
+         // SpO2 samples
+-        if (validData(header, headerIdx)) {
++        if (hasKnownSampleBlocks && validData(header, headerIdx)) {
+             LOG.debug("SpO₂ samples from offset {}", Integer.toHexString(buf.position()));
+             final int unit = buf.getShort(); // Time unit (i.e sample rate)
+             final int count = buf.getShort();
+@@ -176,7 +185,7 @@ public class SleepDetailsParser extends XiaomiActivityParser {
+ 
+         // snore samples
+         if (fileId.getVersion() >= 3) {
+-            if (validData(header, headerIdx)) {
++            if (hasKnownSampleBlocks && validData(header, headerIdx)) {
+                 LOG.debug("Snore level samples from offset {}", Integer.toHexString(buf.position()));
+                 final int unit = buf.getShort(); // Time unit (i.e sample rate)
+                 final int count = buf.getShort();
+@@ -297,6 +306,10 @@ public class SleepDetailsParser extends XiaomiActivityParser {
+                     sample = null;
+                 } else if (type == 17) { // Stages
+                     long currentTime = ts * 1000;
++                    if (fileId.getVersion() >= 6 && dataLen >= 2) {
++                        // v6 repeats the whole night so far after each part of it, with refined stages
++                        stages.removeIf(s -> s.getTimestamp() >= ts * 1000);
++                    }
+                     for (int i = 0; i < dataLen / 2; i++) {
+                         // when the change to the phase occurs
+                         final int val = dataBuf.getShort() & 0xFFFF;
+-- 
+2.43.0
+
